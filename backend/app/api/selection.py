@@ -329,6 +329,42 @@ def _run_multi_case(selector: ValveSelector, payload: SelectionInput, case_list:
 
 
 # ---------------------------------------------------------------------------
+# 规则库逐候选校验（供选型页「按规则库检查」使用）
+# ---------------------------------------------------------------------------
+@router.post("/validate")
+def validate_candidate(payload: dict, db: Session = Depends(get_db)):
+    """按规则库 + 硬约束校验用户手工选定的候选是否合规。
+
+    - input: SelectionInput 的字段（工况参数） + candidate 子对象
+    - candidate 必填: series_code
+    - candidate 可选: dn_label, trim_label, flow_char, pressure_rating,
+                      rated_cv, cv_min, trim_type, seat_type, rangeability
+    - 返回: status=blocked/pass，rules 逐条评估，hard_checks 硬约束明细
+    """
+    from app.schemas import SelectionInput
+
+    try:
+        cand_inp = SelectionInput(**{k: v for k, v in payload.items() if k != "candidate"})
+    except Exception as e:
+        raise HTTPException(422, f"SelectionInput 解析失败: {e}")
+    _validate_single(cand_inp)
+
+    candidate = payload.get("candidate") or {}
+    if not candidate.get("series_code"):
+        raise HTTPException(422, "candidate.series_code 必填")
+
+    selector = ValveSelector(db, stages=1)
+    special = dict(cand_inp.special_req or {})
+    try:
+        result = selector.validate_candidate(cand_inp, special, candidate)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"规则校验异常: {e}")
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 规则库 (只读)
 # ---------------------------------------------------------------------------
 @router.get("/rules", response_model=list[SelectionRuleOut])

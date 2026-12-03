@@ -24,6 +24,9 @@
         <el-button size="small" @click="$router.push('/selection-rules')" plain>
           <el-icon><Reading /></el-icon>规则库
         </el-button>
+        <el-button size="small" @click="validateSelection" :loading="validating" :disabled="!canRun" plain>
+          <el-icon><CircleCheck /></el-icon>按规则库检查
+        </el-button>
         <el-divider direction="vertical" />
         <el-button type="success" size="small" @click="runSelection" :loading="running" :disabled="!canRun">
           <el-icon><VideoPlay /></el-icon>运行选型
@@ -455,6 +458,63 @@
         </div>
       </el-drawer>
     </el-drawer>
+
+    <!-- 规则库校验结果抽屉 -->
+    <el-drawer v-model="validateDrawer" :title="validateTitle" size="680px" direction="rtl">
+      <div v-if="validateResult" class="validate-result">
+        <div class="validate-status-bar" :class="'vs-' + validateResult.status">
+          <el-icon size="20">
+            <CircleClose v-if="validateResult.status === 'blocked'" />
+            <CircleCheck v-else />
+          </el-icon>
+          <span class="vs-text">
+            {{ validateResult.status === 'blocked' ? '存在阻塞项' : '通过检查' }}
+            ：{{ validateResult.series_code }} {{ validateResult.dn_label || '' }}
+          </span>
+          <span v-if="validateResult.cv_required" class="vs-cv">
+            所需 Cv ≈ {{ validateResult.cv_required.toFixed(2) }}
+          </span>
+        </div>
+
+        <!-- 硬约束 -->
+        <h4>硬约束</h4>
+        <el-table :data="validateResult.hard_checks" border size="small">
+          <el-table-column label="项目" prop="check" width="140" />
+          <el-table-column label="结果" width="80" align="center">
+            <template #default="{ row }">
+              <el-tag v-if="row.pass === true" type="success" size="small">通过</el-tag>
+              <el-tag v-else-if="row.pass === false" type="danger" size="small">不通过</el-tag>
+              <el-tag v-else type="info" size="small">未校核</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="说明" prop="detail" />
+        </el-table>
+
+        <!-- 规则逐条 -->
+        <h4>规则库逐条</h4>
+        <el-table :data="validateResult.rules" border size="small" max-height="380">
+          <el-table-column label="类别" prop="category" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" :type="catTag(row.category)">{{ row.category }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="编号" prop="rule_code" width="180" />
+          <el-table-column label="适用系列" prop="target_series" width="100" align="center" />
+          <el-table-column label="动作" prop="action" width="90" align="center" />
+          <el-table-column label="结果" width="100" align="center">
+            <template #default="{ row }">
+              <el-tag size="small" :type="ruleTag(row.result)">{{ row.result }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="说明" prop="message" min-width="220" />
+        </el-table>
+
+        <template v-if="validateResult.warnings?.length">
+          <h4>引擎警告</h4>
+          <el-alert v-for="(w, i) in validateResult.warnings" :key="i" :title="w" type="warning" :closable="false" show-icon style="margin-bottom: 6px" />
+        </template>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -506,6 +566,24 @@ const warnings = ref([])
 const running = ref(false)
 const ran = ref(false)
 const selectedRow = ref(null)
+
+// ---- 规则库校验 ----
+const validating = ref(false)
+const validateDrawer = ref(false)
+const validateResult = ref(null)
+const currentConfig = ref(null)
+const validateTitle = computed(() => {
+  if (!validateResult.value) return '按规则库检查'
+  const s = validateResult.value.series_code || ''
+  const dn = validateResult.value.dn_label || ''
+  return `规则库检查：${s} ${dn}`
+})
+function catTag(c) {
+  return { scope: '', constraint: 'danger', preference: 'warning', post_filter: 'info' }[c] || 'info'
+}
+function ruleTag(r) {
+  return { blocked: 'danger', pass: 'success', warn: 'warning', info: 'info' }[r] || 'info'
+}
 const sortBy = ref('rank')
 const historyDrawer = ref(false)
 const snapshotDrawer = ref(false)
@@ -561,6 +639,7 @@ async function loadValveCases() {
     if (!Array.isArray(list) || !list.length) return
     const cur = list.find(c => c.is_current) || list[0]
     const data = await calcApi.get(valveId.value, cur.id)
+    currentConfig.value = data?.valve_config || null
     const src = data?.cases || []
     // 只载入生效工况（停用工况不参与选型综合判断）
     const active = src.filter(c => c.is_active !== false)
@@ -569,6 +648,20 @@ async function loadValveCases() {
     activeCaseIdx.value = 0
     applyCaseUnits(active[0])
   } catch (e) { /* ignore */ }
+}
+
+// 手工配置的阀体参数 → 校验候选
+function configToCandidate(cfg) {
+  if (!cfg?.valve_style) return null
+  return {
+    series_code: cfg.valve_style,
+    dn_label: cfg.nominal_dn, trim_label: cfg.nominal_trim,
+    rated_cv: cfg.rated_cv, cv_min: null,
+    flow_char: cfg.trim_characteristics || cfg.flow_characteristic,
+    pressure_rating: cfg.pressure_rating,
+    trim_type: cfg.trim_seat_type, seat_type: cfg.seat_type_front,
+    rangeability: cfg.rangeability,
+  }
 }
 
 // 计算工况 → 选型工况字段映射
@@ -687,6 +780,41 @@ function caseToInput(c) {
     density_override: c.density_override ?? null,
     density_override_unit: c.density_override_unit || null,
   }
+}
+
+// ---- 按规则库检查选定候选 ----
+async function validateSelection() {
+  if (!canRun.value) { ElMessage.warning('请先完整填写主工况'); return }
+  // 候选来源: 已选行 > 自动选型 Top1 > 手工配置的阀体参数
+  const cand = selectedRow.value || candidates.value?.[0] || configToCandidate(currentConfig.value)
+  if (!cand?.series_code) {
+    ElMessage.warning('没有可检查的阀型。请先运行选型，或在该位号的计算页选定阀体参数');
+    return
+  }
+  validating.value = true
+  try {
+    const mainIdx = mainCaseIdx.value
+    const main = cases.value[mainIdx]
+    const input = {
+      ...caseToInput(main),
+      project_id: projectId.value, valve_id: valveId.value,
+      media: main.media, fluid_name: main.fluid_name || null,
+      flow_rate: main.flow_rate, flow_rate_unit: caseUnits.value.flow,
+      p1: main.p1, p1_unit: caseUnits.value.p1,
+      p2: main.p2, p2_unit: caseUnits.value.p2,
+      t1: main.t1, t1_unit: caseUnits.value.t1,
+      pipe_size: main.pipe_size, pipe_size_unit: caseUnits.value.pipe_size,
+      leakage_class: form.value.leakage_class, valve_action: form.value.valve_action,
+      rangeability_required: form.value.rangeability_required, cv_required: form.value.cv_required,
+      special_req: { fluid_id: main.fluid_id, ...form.value.special },
+      cases: cases.value.map(caseToInput), main_case_index: mainIdx,
+      candidate: cand,
+    }
+    validateResult.value = await selectionApi.validate(input)
+    validateDrawer.value = true
+  } catch (e) {
+    ElMessage.error(e.message || '校验失败')
+  } finally { validating.value = false }
 }
 
 async function runSelection() {
@@ -940,4 +1068,12 @@ watch(historyDrawer, (v) => { if (v) loadHistory() })
 .col-form::-webkit-scrollbar, .col-result::-webkit-scrollbar { width: 8px; }
 .col-form::-webkit-scrollbar-thumb, .col-result::-webkit-scrollbar-thumb { background: #dcdfe6; border-radius: 4px; }
 .col-form::-webkit-scrollbar-track, .col-result::-webkit-scrollbar-track { background: transparent; }
+
+/* ---- 规则库校验结果 ---- */
+.validate-result h4 { margin: 16px 0 8px; font-size: 13px; color: #303133; }
+.validate-result h4:first-of-type { margin-top: 12px; }
+.validate-status-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 4px; font-size: 13px; font-weight: 600; }
+.validate-status-bar.vs-pass { background: #f0f9eb; color: #67c23a; border-left: 3px solid #67c23a; }
+.validate-status-bar.vs-blocked { background: #fef0f0; color: #f56c6c; border-left: 3px solid #f56c6c; }
+.validate-status-bar .vs-cv { margin-left: auto; font-weight: 400; font-size: 12px; }
 </style>

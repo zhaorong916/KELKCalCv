@@ -228,6 +228,12 @@
               <el-input-number v-model="config.rangeability" :min="1" :precision="0" size="small" :controls="false" style="width:100%" />
             </div>
           </div>
+          <div class="section-footer">
+            <span class="muted">手工选定后可按规则库校验是否符合选型规则</span>
+            <el-button size="small" type="primary" plain :loading="validating" @click="validateConfig" style="margin-left:auto">
+              <el-icon><CircleCheck /></el-icon>按规则库检查
+            </el-button>
+          </div>
         </div>
 
         <!-- 卡片 3：计算系数 -->
@@ -946,6 +952,61 @@
       </el-button>
     </template>
   </el-dialog>
+
+  <!-- 规则库校验结果抽屉 -->
+  <el-drawer v-model="validateDrawer" :title="validateTitle" size="680px" direction="rtl">
+    <div v-if="validateResult" class="validate-result">
+      <div class="validate-status-bar" :class="'vs-' + validateResult.status">
+        <el-icon size="20">
+          <CircleClose v-if="validateResult.status === 'blocked'" />
+          <CircleCheck v-else />
+        </el-icon>
+        <span class="vs-text">
+          {{ validateResult.status === 'blocked' ? '存在阻塞项' : '通过检查' }}
+          ：{{ validateResult.series_code }} {{ validateResult.dn_label || '' }}
+        </span>
+        <span v-if="validateResult.cv_required" class="vs-cv">
+          所需 Cv ≈ {{ validateResult.cv_required.toFixed(2) }}
+        </span>
+      </div>
+
+      <h4>硬约束</h4>
+      <el-table :data="validateResult.hard_checks" border size="small">
+        <el-table-column label="项目" prop="check" width="140" />
+        <el-table-column label="结果" width="80" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.pass === true" type="success" size="small">通过</el-tag>
+            <el-tag v-else-if="row.pass === false" type="danger" size="small">不通过</el-tag>
+            <el-tag v-else type="info" size="small">未校核</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="说明" prop="detail" />
+      </el-table>
+
+      <h4>规则库逐条</h4>
+      <el-table :data="validateResult.rules" border size="small" max-height="380">
+        <el-table-column label="类别" prop="category" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="catTag(row.category)">{{ row.category }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="编号" prop="rule_code" width="180" />
+        <el-table-column label="适用系列" prop="target_series" width="100" align="center" />
+        <el-table-column label="动作" prop="action" width="90" align="center" />
+        <el-table-column label="结果" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="ruleTag(row.result)">{{ row.result }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="说明" prop="message" min-width="220" />
+      </el-table>
+
+      <template v-if="validateResult.warnings?.length">
+        <h4>引擎警告</h4>
+        <el-alert v-for="(w, i) in validateResult.warnings" :key="i" :title="w" type="warning" :closable="false" show-icon style="margin-bottom: 6px" />
+      </template>
+    </div>
+  </el-drawer>
 </template>
 
 <script setup>
@@ -953,6 +1014,7 @@ import { ref, computed, onMounted, watch, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { valvesApi, calcApi, fluidsApi, unitsApi, valveTypesApi, publicOptionsApi, pipeDataApi } from '@/api'
+import { selectionApi } from '@/api/selection'
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -1346,6 +1408,21 @@ const pipeDataList = ref([])
 const config = ref({})
 const cases = ref([])
 const results = ref({})
+
+// ---- 按规则库检查（手工选定的阀体参数） ----
+const validating = ref(false)
+const validateDrawer = ref(false)
+const validateResult = ref(null)
+const validateTitle = computed(() => {
+  if (!validateResult.value) return '按规则库检查'
+  return `规则库检查：${validateResult.value.series_code || ''} ${validateResult.value.dn_label || ''}`
+})
+function catTag(c) {
+  return { scope: '', constraint: 'danger', preference: 'warning', post_filter: 'info' }[c] || 'info'
+}
+function ruleTag(r) {
+  return { blocked: 'danger', pass: 'success', warn: 'warning', info: 'info' }[r] || 'info'
+}
 
 // ---- 阀门选型级联 & 曲线数据 ----
 const filterConfigs = ref({})   // curve-options 返回的 filter_configs
@@ -2246,6 +2323,69 @@ async function saveCases() {
   } catch (e) { ElMessage.error(e.message) }
 }
 
+// ---- 按规则库检查手工选定的阀体参数 ----
+function numOrNull(v) {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+function fluidMedia(c) {
+  const f = c.fluid_id ? fluids.value.find(x => x.id === c.fluid_id) : null
+  return c.fluid_state_override || f?.default_state || 'liquid'
+}
+function caseToSelInput(c) {
+  const isVol = c.flow_unit === 'vol'
+  return {
+    case_no: c.case_no, case_name: c.case_name,
+    media: fluidMedia(c),
+    fluid_name: c.fluid_name_custom || (c.fluid_id ? fluids.value.find(x => x.id === c.fluid_id)?.fluid_name : null),
+    flow_rate: (isVol ? c.flow_vol : c.flow_mass) ?? null,
+    flow_rate_unit: isVol ? caseUnits.flow_vol : caseUnits.flow_mass,
+    p1: c.p1, p1_unit: caseUnits.p1,
+    p2: c.p2, p2_unit: caseUnits.p2,
+    t1: c.t1, t1_unit: caseUnits.t1,
+    pipe_size: c.pipe_diameter, pipe_size_unit: caseUnits.pipe_diameter,
+    density_override: c.density_override ?? null,
+    density_override_unit: c.density_override ? caseUnits.density_override : null,
+  }
+}
+
+async function validateConfig() {
+  if (!config.value.valve_style) { ElMessage.warning('请先在「阀门计算数据」选定阀门型号'); return }
+  const active = cases.value.filter(c => c.is_active !== false)
+  if (!active.length) { ElMessage.warning('请先填写至少一组生效工况'); return }
+  const main = active[0]
+  validating.value = true
+  try {
+    const payload = {
+      ...caseToSelInput(main),
+      project_id: Number(pid.value), valve_id: Number(vid.value),
+      leakage_class: config.value.leakage_class || null,
+      valve_action: 'modulating',
+      rangeability_required: config.value.rangeability || null,
+      special_req: { fluid_id: main.fluid_id, high_temp: main.t1 > 230, low_temp: main.t1 < -45 },
+      cases: active.map(caseToSelInput),
+      main_case_index: 0,
+      candidate: {
+        series_code: config.value.valve_style,
+        dn_label: config.value.nominal_dn,
+        trim_label: config.value.nominal_trim,
+        rated_cv: numOrNull(config.value.rated_cv),
+        cv_min: null,
+        flow_char: config.value.trim_characteristics || config.value.flow_characteristic,
+        pressure_rating: config.value.pressure_rating,
+        trim_type: config.value.trim_seat_type,
+        seat_type: config.value.seat_type_front,
+        rangeability: numOrNull(config.value.rangeability),
+      },
+    }
+    validateResult.value = await selectionApi.validate(payload)
+    validateDrawer.value = true
+  } catch (e) {
+    ElMessage.error(e.message || '校验失败')
+  } finally { validating.value = false }
+}
+
 // 根据 Cv vs Travel 曲线插值计算开度, 无曲线时按流量特性标准公式兜底
 // @param cvRequired 所需 Cv
 // @param ratedCv 额定 Cv
@@ -2423,8 +2563,7 @@ onMounted(async () => {
 .section-card.is-collapsed .section-title { margin-bottom: 0; padding-bottom: 0; border-bottom-color: transparent; }
 .section-card.is-collapsed .collapse-arrow { transform: rotate(-90deg); }
 .title-actions { margin-left: auto; display: flex; gap: 6px; }
-.section-footer { margin-top: 10px; display: flex; align-items: center; gap: 10px; }
-.empty-hint { text-align: center; padding: 30px 0; color: #909399; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+.section-footer { margin-top: 10px; display: flex; align-items: center; gap: 10px; }.empty-hint { text-align: center; padding: 30px 0; color: #909399; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 20px; }
 .form-grid .form-row.full-width { grid-column: 1 / -1; }
@@ -2529,4 +2668,12 @@ onMounted(async () => {
 .form-sub-group { margin-bottom: 14px; padding: 8px 10px; background: #fafbfc; border-radius: 4px; border-left: 3px solid #409eff; }
 .form-sub-group + .form-sub-group { border-left-color: #67c23a; }
 .form-sub-title { font-size: 13px; font-weight: 600; color: #303133; margin-bottom: 8px; }
+
+/* ---- 规则库校验结果 ---- */
+.validate-result h4 { margin: 16px 0 8px; font-size: 13px; color: #303133; }
+.validate-result h4:first-of-type { margin-top: 12px; }
+.validate-status-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 4px; font-size: 13px; font-weight: 600; }
+.validate-status-bar.vs-pass { background: #f0f9eb; color: #67c23a; border-left: 3px solid #67c23a; }
+.validate-status-bar.vs-blocked { background: #fef0f0; color: #f56c6c; border-left: 3px solid #f56c6c; }
+.validate-status-bar .vs-cv { margin-left: auto; font-weight: 400; font-size: 12px; }
 </style>

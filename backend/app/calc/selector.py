@@ -400,6 +400,197 @@ class ValveSelector:
             "series_product_line": vt.product_line,
         }
 
+    # -- 规则库逐候选校验（供选型页「按规则库检查」使用） -----------------
+    def validate_candidate(self, inp, special, candidate: dict) -> dict:
+        """对用户手工选定的候选（series_code/dn_label/trim_label/rated_cv 等）
+        逐条跑规则库 + 硬约束，返回 blocked/warn/pass/info 清单。"""
+        from app.models import ValveType as VT
+        candidate = dict(candidate)
+
+        def _num(v):
+            if v is None or v == "":
+                return None
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        # 前端表单可能以字符串提交数值字段，统一转数值避免比较报错
+        for k in ("rated_cv", "cv_min", "rangeability"):
+            candidate[k] = _num(candidate.get(k))
+
+        warnings: list[str] = []
+        base_ctx = self._base_ctx(inp, special)
+        cv_req = self._calc_cv_required(inp, special, warnings)
+        if cv_req is not None:
+            base_ctx["cv_required"] = cv_req
+        base_ctx["flow_regime"] = getattr(self, "_flow_regime", "") or None
+
+        # series_ctx
+        vt = self.db.query(VT).filter(VT.series_code == candidate.get("series_code")).first()
+        s_ctx = self._series_ctx(vt) if vt else {
+            "series_code": candidate.get("series_code"),
+            "series_category": None, "series_product_line": None,
+        }
+
+        cand_ctx = dict(base_ctx)
+        cand_ctx.update(s_ctx)
+        cand_ctx.update({
+            "rated_cv": candidate.get("rated_cv"),
+            "cv_min": candidate.get("cv_min"),
+            "rangeability": candidate.get("rangeability"),
+            "dn_label": candidate.get("dn_label"),
+            "trim_label": candidate.get("trim_label"),
+            "flow_char": candidate.get("flow_char"),
+            "pressure_rating": candidate.get("pressure_rating"),
+            "trim_type": candidate.get("trim_type"),
+            "seat_type": candidate.get("seat_type"),
+        })
+
+        out_rules: list[dict] = []
+        hard: list[dict] = []
+        blocked = False
+        warns = []
+
+        def _r(rule, matched, result, message):
+            out_rules.append({
+                "rule_code": rule.rule_code,
+                "category": rule.category, "target_series": rule.target_series,
+                "action": rule.action, "priority": getattr(rule, "priority", None),
+                "matched": bool(matched), "result": result, "message": message,
+            })
+
+        # --- scope ---
+        scope_rules = self._rules("scope")
+        # 如果某系列有 require 规则，必须至少命中一条；有 exclude 规则且命中则 blocked
+        has_require = False
+        require_hit = False
+        for rule in scope_rules:
+            if not self._rule_applies(rule, cand_ctx["series_code"]):
+                continue
+            matched = match_condition(rule.condition_expr, cand_ctx, rule.condition_op, warnings)
+            if rule.action == "exclude" and matched:
+                blocked = True
+                _r(rule, matched, "blocked", f"scope exclude 规则命中：{rule.rule_code}")
+            elif rule.action == "require":
+                has_require = True
+                if matched:
+                    require_hit = True
+                _r(rule, matched, ("blocked" if not matched else "pass"),
+                   f"scope require 规则：{rule.rule_code} {'满足' if matched else '未满足（阻塞）'}")
+            else:
+                _r(rule, matched, "info", f"scope 规则：{rule.rule_code}")
+        if has_require and not require_hit:
+            blocked = True
+
+        # --- constraint ---
+        for rule in self._rules("constraint"):
+            if not self._rule_applies(rule, cand_ctx["series_code"]):
+                continue
+            matched = match_condition(rule.condition_expr, cand_ctx, rule.condition_op, warnings)
+            if rule.action == "exclude" and matched:
+                blocked = True
+                _r(rule, matched, "blocked", f"constraint exclude：{rule.rule_code}")
+            elif rule.action == "require":
+                if matched:
+                    _r(rule, matched, "pass", f"constraint require 满足：{rule.rule_code}")
+                else:
+                    blocked = True
+                    _r(rule, matched, "blocked", f"constraint require 未满足：{rule.rule_code}")
+            else:
+                _r(rule, matched, "info", f"constraint 规则：{rule.rule_code}")
+
+        # --- 硬约束 ---
+        rated = candidate.get("rated_cv")
+        if cv_req is None or self._cv_invalid:
+            hard.append({"check": "cv_required", "pass": False,
+                         "detail": f"Cv 反算无效：{'分母为0' if self._cv_invalid else '工况不完整'}"})
+        elif not rated:
+            hard.append({"check": "cv_rated_present", "pass": False, "detail": "候选缺少 rated_cv"})
+        elif cv_req > rated:
+            blocked = True
+            hard.append({"check": "cv_sufficient", "pass": False,
+                         "detail": f"所需 Cv={cv_req:.2f} > 额定 Cv={rated}（差 {(cv_req/rated):.2f}x）"})
+        else:
+            hard.append({"check": "cv_sufficient", "pass": True,
+                         "detail": f"所需 Cv={cv_req:.2f} <= 额定 Cv={rated}"})
+
+        pipe = base_ctx.get("pipe_size")
+        dn_mm = self._dn_mm(candidate.get("dn_label"))
+        if pipe and dn_mm is not None and dn_mm > pipe:
+            blocked = True
+            hard.append({"check": "pipe_size", "pass": False,
+                         "detail": f"阀 DN={dn_mm} > 管道 DN={pipe:.1f}"})
+        elif pipe and dn_mm is not None:
+            hard.append({"check": "pipe_size", "pass": True,
+                         "detail": f"阀 DN={dn_mm} <= 管道 DN={pipe:.1f}"})
+        elif pipe:
+            hard.append({"check": "pipe_size", "pass": None, "detail": "候选 dn_label 无法解析为 mm"})
+
+        # 曲线
+        try:
+            from app.calc.selector import _load_curves
+            _load_curves(self.db, candidate.get("series_code"),
+                         candidate.get("pressure_rating"), candidate.get("dn_label"),
+                         candidate.get("trim_label"), candidate.get("trim_type"),
+                         candidate.get("flow_char"), candidate.get("seat_type"))
+            hard.append({"check": "curves", "pass": True, "detail": "曲线配置完整"})
+        except Exception as e:
+            hard.append({"check": "curves", "pass": False, "detail": f"曲线缺失：{e}"})
+
+        # 可调比：优先按 cv_min 反算，缺失时退回候选声明的 rangeability
+        cv_min = candidate.get("cv_min")
+        ra_req = base_ctx.get("rangeability_required")
+        ra_declared = candidate.get("rangeability")
+        ra = (rated / cv_min) if (rated and cv_min) else ra_declared
+        if ra:
+            if ra_req and ra < ra_req:
+                hard.append({"check": "rangeability", "pass": False,
+                             "detail": f"可调比 {ra:.1f} < 要求 {ra_req}"})
+            else:
+                src = "按额定/最小 Cv 反算" if (rated and cv_min) else "候选声明值"
+                hard.append({"check": "rangeability", "pass": True,
+                             "detail": f"可调比 {ra:.1f}（{src}）{f'>= 要求 {ra_req}' if ra_req else ''}"})
+        elif rated and not cv_min:
+            hard.append({"check": "rangeability", "pass": None, "detail": "候选缺少 cv_min / rangeability，未校核"})
+
+        # --- preference / post_filter 汇总信息 ---
+        for rule in self._rules("preference"):
+            if not self._rule_applies(rule, cand_ctx["series_code"]):
+                continue
+            matched = match_condition(rule.condition_expr, cand_ctx, rule.condition_op, warnings)
+            payload = rule.action_payload or {}
+            pts = int(payload.get("score", 0) or 0)
+            if rule.action == "boost":
+                _r(rule, matched, "info" if matched else "info",
+                   f"preference boost +{pts} 分：{rule.rule_code}（{'匹配' if matched else '未匹配'}）")
+            elif rule.action == "penalty":
+                _r(rule, matched, "warn" if matched else "info",
+                   f"preference penalty -{pts} 分：{rule.rule_code}（{'匹配' if matched else '未匹配'}）")
+        for rule in self._rules("post_filter"):
+            if not self._rule_applies(rule, cand_ctx["series_code"]):
+                continue
+            matched = match_condition(rule.condition_expr, cand_ctx, rule.condition_op, warnings)
+            _r(rule, matched, "warn" if matched else "info",
+               f"post_filter {rule.action}：{rule.rule_code}（{'匹配' if matched else '未匹配'}）")
+
+        # 把 selector 级别 warnings 也带回去
+        for w in warnings:
+            if w not in warns:
+                warns.append(w)
+
+        return {
+            "series_code": candidate.get("series_code"),
+            "dn_label": candidate.get("dn_label"),
+            "trim_label": candidate.get("trim_label"),
+            "rated_cv": candidate.get("rated_cv"),
+            "cv_required": cv_req,
+            "status": "blocked" if blocked else "pass",
+            "rules": out_rules,
+            "hard_checks": hard,
+            "warnings": warns,
+        }
+
     # -- 阶段 1: scope -----------------------------------------------------
     def _stage_scope(self, inp, special, warnings) -> list:
         ctx = self._base_ctx(inp, special)
@@ -542,12 +733,20 @@ class ValveSelector:
 
     @staticmethod
     def _dn_mm(dn_label: Optional[str]) -> Optional[float]:
-        """阀门口径标签 → mm（库中格式为 JIS A, 如 '100A' / '25A'）。"""
+        """阀门口径标签 → mm（'100A' / '25A' / 'DN80' / '2in' / '2"'）。"""
         if not dn_label:
             return None
         s = str(dn_label).strip().upper()
+        if s.startswith("DN"):
+            s = s[2:]
         if s.endswith("A"):
             s = s[:-1]
+        if s.endswith("IN") or s.endswith('"'):
+            s = s[:-2] if s.endswith("IN") else s[:-1]
+            try:
+                return round(float(s.strip()) * 25.4, 1)
+            except ValueError:
+                return None
         try:
             return float(s)
         except ValueError:

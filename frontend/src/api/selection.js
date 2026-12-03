@@ -141,6 +141,29 @@ export const selectionApi = {
 
   /** 自然语言 → 候选规则(大模型；只解析不写库，未配置时后端返回 503) */
   parseRuleNl: async (text) => http.post('/selection/rules/parse-nl', { text }),
+
+  /** 按规则库 + 硬约束校验用户手工选定的候选是否合规 */
+  validate: async (payload) => {
+    if (USE_MOCK) {
+      await delay(500)
+      return {
+        series_code: payload.candidate?.series_code,
+        status: 'pass',
+        cv_required: 3.11,
+        rules: [
+          { rule_code: 'R-SCOPE-GLOBAL-001', category: 'scope', target_series: '*', action: 'exclude', matched: false, result: 'info', message: 'scope 规则：R-SCOPE-GLOBAL-001' },
+          { rule_code: 'R-CON-GLOBAL-003', category: 'constraint', target_series: '*', action: 'exclude', matched: false, result: 'info', message: 'constraint 规则：R-CON-GLOBAL-003' },
+        ],
+        hard_checks: [
+          { check: 'cv_sufficient', pass: true, detail: '所需 Cv=3.11 <= 额定 Cv=8.0' },
+          { check: 'pipe_size', pass: true, detail: '阀 DN=50 <= 管道 DN=52.5' },
+          { check: 'curves', pass: true, detail: '曲线配置完整' },
+        ],
+        warnings: [],
+      }
+    }
+    return http.post('/selection/validate', payload)
+  },
 }
 
 // ---------------------------------------------------------------------------
