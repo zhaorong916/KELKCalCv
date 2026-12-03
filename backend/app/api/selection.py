@@ -193,6 +193,8 @@ def _case_input(payload: SelectionInput, cs) -> SelectionInput:
         "dp": cs.dp,
         "pipe_size": cs.pipe_size,
         "pipe_size_unit": cs.pipe_size_unit or payload.pipe_size_unit,
+        "density_override": cs.density_override if cs.density_override is not None else payload.density_override,
+        "density_override_unit": cs.density_override_unit or payload.density_override_unit,
         "cv_required": cs.cv_required if cs.cv_required is not None else payload.cv_required,
     })
     return SelectionInput(**data)

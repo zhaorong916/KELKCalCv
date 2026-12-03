@@ -587,6 +587,8 @@ function mapCaseFromCalc(c) {
     flow_rate: (isVol ? c.flow_vol : c.flow_mass) ?? null,
     flow_rate_unit: isVol ? (c.flow_vol_unit || null) : (c.flow_mass_unit || null),
     pipe_size: c.pipe_diameter ?? null,
+    density_override: c.density_override ?? null,
+    density_override_unit: c.density_override_unit || null,
   }
 }
 
@@ -682,6 +684,8 @@ function caseToInput(c) {
     dp: p1Conv != null && p2Conv != null ? p1Conv - p2Conv : null,
     t1: c.t1, t1_unit: caseUnits.value.t1,
     pipe_size: c.pipe_size, pipe_size_unit: caseUnits.value.pipe_size,
+    density_override: c.density_override ?? null,
+    density_override_unit: c.density_override_unit || null,
   }
 }
 

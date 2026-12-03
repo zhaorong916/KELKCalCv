@@ -658,6 +658,8 @@ class SelectionCaseIn(BaseModel):
     dp: Optional[float] = None
     pipe_size: Optional[float] = None
     pipe_size_unit: Optional[str] = None
+    density_override: Optional[float] = None
+    density_override_unit: Optional[str] = None
     cv_required: Optional[float] = None
 
 
@@ -679,6 +681,8 @@ class SelectionInput(BaseModel):
     dp: Optional[float] = Field(None, description="压差 kPa")
     pipe_size: Optional[float] = Field(None, description="管道尺寸（按 pipe_size_unit）")
     pipe_size_unit: Optional[str] = Field(None, description="管径单位代码, 默认按 mm")
+    density_override: Optional[float] = Field(None, description="密度覆盖（按 density_override_unit），优先于介质库默认密度")
+    density_override_unit: Optional[str] = Field(None, description="密度单位代码, 默认按 kg/m3")
     leakage_class: Optional[str] = Field(None, description="IV / V / VI")
     valve_action: Optional[str] = Field(None, description="modulating / on_off")
     special_req: Optional[dict] = Field(None, description="特殊要求: nace/fire_safe/low_temp/high_temp/copper_free 等")

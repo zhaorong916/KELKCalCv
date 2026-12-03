@@ -334,6 +334,8 @@ class ValveSelector:
         self.db = db
         self.stages = max(1, int(stages or 1))
         self._rules_by_cat: dict[str, list] = {}
+        self._flow_regime = ""
+        self._cv_invalid = False
 
     # -- 规则缓存 ----------------------------------------------------------
     def _rules(self, category: str) -> list:
@@ -426,6 +428,10 @@ class ValveSelector:
     def _stage_constraint(self, inp, special, survivors, warnings) -> list:
         base_ctx = self._base_ctx(inp, special)
         cv_required = self._calc_cv_required(inp, special, warnings)
+        # Cv 反算出非正值属计算异常（如分母为 0），不能当作「Cv=0 的需求」放行全部候选
+        if self._cv_invalid:
+            warnings.append("Cv 反算结果无效，本次不产出候选（请核查工况/相态/密度）")
+            return []
         flow_regime = getattr(self, "_flow_regime", "") or ""
         base_ctx["flow_regime"] = flow_regime or None
         if cv_required is not None:
@@ -443,7 +449,7 @@ class ValveSelector:
                 ctx["cv_min"] = cand["cv_min"]
 
                 # 硬约束: 所需 Cv 已超过全开额定 Cv → 该口径/阀芯无法通过流量
-                if cv_required and cand["rated_cv"] and cv_required > cand["rated_cv"]:
+                if cv_required is not None and cand["rated_cv"] and cv_required > cand["rated_cv"]:
                     continue
 
                 # 硬约束: 阀门口径不得大于管道口径（缩径只缩阀内件, 不放大阀体）
@@ -468,7 +474,7 @@ class ValveSelector:
                 info = curves.get("stroke_info") or {}
                 divisor = info.get("divisor") or (curves.get("stroke_info") or {}).get("opening_angle")
                 opening = None
-                if cv_required and cand["rated_cv"]:
+                if cv_required is not None and cand["rated_cv"]:
                     phi = cv_required / cand["rated_cv"]
                     stk = _cv_ratio_to_stk(
                         phi, curves.get("stroke_mode"), curves.get("eqcv"),
@@ -632,6 +638,8 @@ class ValveSelector:
         from app.calc.cv_core import ValveCoeffs
         from app.calc.engine import calculate_case
 
+        self._flow_regime = ""
+        self._cv_invalid = False
         fluid = self._build_fluid(inp, special, warnings)
         p1 = _conv(inp.p1, getattr(inp, "p1_unit", None), "pressure")
         p2 = _conv(inp.p2, getattr(inp, "p2_unit", None), "pressure")
@@ -647,12 +655,30 @@ class ValveSelector:
 
         flow_unit, mass_flow, vol_flow = self._parse_flow(inp)
         pipe_diameter = _conv(inp.pipe_size, getattr(inp, "pipe_size_unit", None), "diameter") or 0.0
+
+        # 相态 + 密度覆盖透传：与计算页 run_calculation 口径一致，
+        # 避免退回 fluid.default_state（如氨 default=gas）导致液氨工况被当成气相算。
+        fluid_state_override = getattr(inp, "media", None) or None
+        density_override = None
+        rho_raw = getattr(inp, "density_override", None)
+        if rho_raw is not None:
+            from app.calc.units import convert_process_case
+            rho_conv = convert_process_case({
+                "p1": inp.p1, "p1_unit": getattr(inp, "p1_unit", None),
+                "t1": inp.t1, "t1_unit": getattr(inp, "t1_unit", None),
+                "density_override": rho_raw,
+                "density_override_unit": getattr(inp, "density_override_unit", None),
+            }, db_session=self.db)
+            density_override = rho_conv.get("density_override")
+
         try:
             cr = calculate_case(
                 case_no=1, case_name="selection", fluid=fluid,
                 valve_coeffs=ValveCoeffs(rated_cv=0.0, stages=self.stages),
                 p1=p1, p2=p2, t1=t1,
                 mass_flow=mass_flow, vol_flow=vol_flow, flow_unit=flow_unit,
+                fluid_state_override=fluid_state_override,
+                density_override=density_override,
                 pipe_diameter=pipe_diameter, pipe_wall=0.0, distance=1.0,
             )
         except Exception as e:
@@ -662,8 +688,14 @@ class ValveSelector:
         if cr.cv is None:
             warnings.append(f"Cv 反算失败: {cr.message}")
             return None
+        cv_value = cr.cv.cv_required
+        if cv_value is None or cv_value <= 0:
+            # 反算出非正值（典型为分母为 0）属计算异常，不能当作有效 Cv 需求
+            self._cv_invalid = True
+            warnings.append(f"Cv 反算结果无效({cv_value}): {cr.message}")
+            return None
         warnings.extend([w for w in (cr.cv.warnings or []) if w not in warnings])
-        return cr.cv.cv_required
+        return cv_value
 
     @staticmethod
     def _parse_flow(inp) -> tuple:

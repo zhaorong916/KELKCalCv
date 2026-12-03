@@ -113,12 +113,15 @@ def _fake_curves_linear(db, series_code, pressure_rating, dn_label, trim_label,
 class _TestSelector(ValveSelector):
     """固定 cv_required / flow_regime，避免依赖介质物性与整套引擎。"""
 
-    def __init__(self, db, cv_required=None, flow_regime=""):
+    def __init__(self, db, cv_required=None, flow_regime="", cv_invalid=False):
         super().__init__(db)
         self._cv_required = cv_required
         self._flow_regime = flow_regime
+        self._cv_invalid_stub = cv_invalid
 
     def _calc_cv_required(self, inp, special, warnings):
+        # 真实实现会在此设置 _cv_invalid 标志，桩需同步模拟
+        self._cv_invalid = self._cv_invalid_stub
         return self._cv_required
 
 
@@ -354,6 +357,45 @@ class TestConstraintStage(unittest.TestCase):
         # R=10 低于下限 → 被剔除
         rows_out = [cv_row("GC120", dn_label="40A", rated_cv=100.0, cv_min=10.0)]
         self.assertEqual(self._run(rows_out, rules), [])
+
+    def test_cv_invalid_rejects_all_candidates(self):
+        """Cv 反算结果 <=0（典型为分母为 0）应剔除全部候选并告警，而非静默放行。"""
+        rows = [cv_row("GC120", dn_label="40A", rated_cv=100.0)]
+        fdb = FakeDB(series=[series("GC120", "globe")], rules=[], cv_rows=rows)
+        sel = _TestSelector(fdb, cv_required=None, cv_invalid=True)
+        warns = []
+        with patch("app.calc.selector._load_curves", _fake_curves_linear):
+            cands = sel._stage_constraint(_input(), {}, [series("GC120", "globe")], warns)
+        self.assertEqual(cands, [])
+        self.assertTrue(any("Cv 反算结果无效" in w for w in warns))
+
+    def test_density_and_state_override_passed_to_engine(self):
+        """_calc_cv_required 必须把相态与密度覆盖透传给 calculate_case（防止密度链再断）。"""
+        fdb = FakeDB()
+        sel = ValveSelector(fdb, stages=1)
+        sel._build_fluid = lambda inp, special, warnings: {
+            "fluid_name": "Ammonia", "is_water": False, "default_state": "gas"}
+        sel._parse_flow = lambda inp: ("mass", 5775.0, 0.0)
+        captured = {}
+
+        class _Cr:
+            cv = SimpleNamespace(cv_required=3.11, flow_regime="", warnings=[])
+
+        def _fake_cc(**kw):
+            captured.update(kw)
+            return _Cr()
+
+        inp = _input(media="liquid", p1=2.47, p1_unit="MPaA", p2=1.69, p2_unit="MPaA",
+                     t1=30.0, t1_unit="C", pipe_size=26.6446, pipe_size_unit="mm",
+                     density_override=592.46, density_override_unit="kg_m3")
+        with patch("app.calc.selector._conv", lambda v, u, c: v), \
+             patch("app.calc.units.convert_process_case",
+                   lambda raw, db_session=None: {"density_override": 592.46}), \
+             patch("app.calc.engine.calculate_case", _fake_cc):
+            cv = sel._calc_cv_required(inp, {}, [])
+        self.assertAlmostEqual(cv, 3.11)
+        self.assertEqual(captured["fluid_state_override"], "liquid")
+        self.assertAlmostEqual(captured["density_override"], 592.46)
 
 
 class TestPreferenceStage(unittest.TestCase):
