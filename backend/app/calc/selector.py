@@ -35,7 +35,7 @@ from app.models import (
     AllowablePressureDrop,
 )
 from app.schemas import SelectionInput, CandidateOut, SelectionResultOut
-from app.calc.units import BUILTIN_UNITS, convert
+from app.calc.units import BUILTIN_UNITS, convert, convert_process_case
 
 # ---------------------------------------------------------------------------
 # 条件表达式白名单与算子
@@ -697,23 +697,34 @@ class ValveSelector:
         warnings.extend([w for w in (cr.cv.warnings or []) if w not in warnings])
         return cv_value
 
-    @staticmethod
-    def _parse_flow(inp) -> tuple:
-        """解析流量并换算为内部单位（质量 kg/h / 体积 m³/h 或 Nm³/h）。
+    def _parse_flow(self, inp) -> tuple:
+        """解析流量并换算为内部单位（质量 kg/h / 体积 m³/h）。
 
-        前端传的是单位字典中的 unit_code（如 kg_h / t_h / m3_h / Nm3_h），
-        必须换算后再送引擎，否则 t/h 会被当成 kg/h 导致 Cv 偏差 1000 倍。
+        体积流量若为标况（Nm3/h、Nm3/h@20℃、SCFM 等），必须按 P1/T1 折算为工况体积。
+        这里直接复用 convert_process_case，与计算页 run_calculation 保持同一换算口径；
+        否则标况体积被当作工况体积，会使 Cv 偏大数十倍（如 9475 Nm3/h → 66.03 m³/h）。
         """
         q = _num(getattr(inp, "flow_rate", None)) or 0.0
         unit = (getattr(inp, "flow_rate_unit", None) or "").strip()
         if q <= 0:
             return "mass", 0.0, 0.0
         vol_code = any(u[0].startswith("vol_flow") and u[1] == unit for u in BUILTIN_UNITS)
+        is_vol = vol_code or any(t in unit.lower() for t in ("m3", "m³", "nm3", "l/h", "l/min", "gpm", "bpd", "scfm"))
         is_gas = (getattr(inp, "media", None) or "") in ("gas", "steam")
-        if vol_code or any(t in unit.lower() for t in ("m3", "m³", "nm3", "l/h", "l/min", "gpm", "bpd", "scfm")):
-            cat = "vol_flow_gas" if is_gas else "vol_flow_liquid"
-            return "vol", 0.0, convert(q, unit, cat)
-        return "mass", convert(q, unit, "mass_flow"), 0.0
+        raw = {
+            "p1": getattr(inp, "p1", None), "p1_unit": getattr(inp, "p1_unit", None),
+            "t1": getattr(inp, "t1", None), "t1_unit": getattr(inp, "t1_unit", None),
+        }
+        if is_vol:
+            # vol_liquid 让 convert_process_case 选液体量纲类目，避免对液体误用气体标况修正
+            raw.update({"flow_unit": "vol" if is_gas else "vol_liquid",
+                        "flow_vol": q, "flow_vol_unit": unit})
+        else:
+            raw.update({"flow_unit": "mass", "flow_mass": q, "flow_mass_unit": unit})
+        conv = convert_process_case(raw, db_session=self.db)
+        if is_vol:
+            return "vol", 0.0, conv.get("flow_vol") or 0.0
+        return "mass", conv.get("flow_mass") or 0.0, 0.0
 
     def _build_fluid(self, inp, special, warnings) -> dict:
         from app.models import Fluid
