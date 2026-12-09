@@ -136,22 +136,36 @@ def get_calculation(vid: int, cid: int, db: Session = Depends(get_db)):
     cfg = db.query(ValveConfig).filter(ValveConfig.calculation_id == cid).first()
     cases = db.query(ProcessCase).filter(ProcessCase.calculation_id == cid).order_by(ProcessCase.case_no).all()
     results = db.query(CalcResult).join(ProcessCase).filter(ProcessCase.calculation_id == cid).all()
+    case_map = {pc.id: pc for pc in cases}
+
+    def _result_payload(r):
+        detail = json.loads(r.detail) if r.detail else None
+        detail = detail if isinstance(detail, dict) else {}
+        # phase 优先取持久化值；旧结果未存时按工况介质默认相态兜底
+        # （与引擎一致：fluid_state_override or default_state；水的 T/P 自动判定需重算后精确）
+        phase = detail.get("phase")
+        if not phase:
+            pc = case_map.get(r.process_case_id)
+            if pc:
+                fdict = _build_fluid_dict(db, pc.fluid_id, pc.fluid_name_custom)
+                phase = pc.fluid_state_override or fdict.get("default_state") or ""
+        return {
+            "cv_required": r.cv_required, "cv_rated_selected": r.cv_rated_selected,
+            "cv_opening": r.cv_opening, "flow_regime": r.flow_regime,
+            "dp": r.dp, "dp_choked": r.dp_choked, "x": r.x, "x_t_eff": r.x_t_eff,
+            "y": r.y, "fl_eff": r.fl_eff, "reynolds": r.reynolds, "fp": r.fp,
+            "noise_dba": r.noise_dba, "noise_freq_peak": r.noise_freq_peak,
+            "noise_method": r.noise_method, "status": r.status, "message": r.message,
+            "phase": phase or "", "reduced_port": bool(detail.get("reduced_port", False)),
+            "detail": detail or None,
+            "calculated_at": r.calculated_at.isoformat() if r.calculated_at else None,
+        }
+
     return {
         "calculation": CalculationOut.model_validate(calc).model_dump(),
         "valve_config": ValveConfigSchema.model_validate(cfg).model_dump() if cfg else None,
         "cases": [ProcessCaseOut.model_validate(c).model_dump() for c in cases],
-        "results": {
-            r.process_case_id: {
-                "cv_required": r.cv_required, "cv_rated_selected": r.cv_rated_selected,
-                "cv_opening": r.cv_opening, "flow_regime": r.flow_regime,
-                "dp": r.dp, "dp_choked": r.dp_choked, "x": r.x, "x_t_eff": r.x_t_eff,
-                "y": r.y, "fl_eff": r.fl_eff, "reynolds": r.reynolds, "fp": r.fp,
-                "noise_dba": r.noise_dba, "noise_freq_peak": r.noise_freq_peak,
-                "noise_method": r.noise_method, "status": r.status, "message": r.message,
-                "detail": json.loads(r.detail) if r.detail else None,
-                "calculated_at": r.calculated_at.isoformat() if r.calculated_at else None,
-            } for r in results
-        },
+        "results": {r.process_case_id: _result_payload(r) for r in results},
     }
 
 
@@ -327,7 +341,8 @@ def run_calculation(vid: int, cid: int, db: Session = Depends(get_db)):
                 rangeability=cfg.rangeability,
             )
         nr = cr.noise
-        _upsert_result(db, pc.id, cv, nr, cr)
+        # 引擎已按工况口径改写 vc.reduced_port（port_diameter < pipe_diameter-0.5）
+        _upsert_result(db, pc.id, cv, nr, cr, reduced_port=vc.reduced_port)
         out.append(CaseResultOut(**cr.to_dict()))
 
     calc.status = "已计算"
@@ -395,7 +410,7 @@ def preview_calculation(vid: int, req: CalculateRequest, db: Session = Depends(g
     return out
 
 
-def _upsert_result(db: Session, case_id: int, cv, nr, cr):
+def _upsert_result(db: Session, case_id: int, cv, nr, cr, reduced_port: bool = False):
     """保存/更新单工况计算结果。"""
     r = db.query(CalcResult).filter(CalcResult.process_case_id == case_id).first()
     if not r:
@@ -425,5 +440,9 @@ def _upsert_result(db: Session, case_id: int, cv, nr, cr):
         detail["noise"] = nr.detail
     if cr and cr.velocities:
         detail["velocities"] = cr.velocities
+    # 持久化相态与缩径标志，供详情接口（GET）展示时与 /run 返回保持一致
+    if cr and getattr(cr, "phase", None):
+        detail["phase"] = cr.phase
+    detail["reduced_port"] = bool(reduced_port)
     r.detail = json.dumps(detail, ensure_ascii=False, default=str)
     r.calculated_at = datetime.now()

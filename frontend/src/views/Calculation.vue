@@ -2022,24 +2022,27 @@ function cvFullDpText(r) {
   if (r.cv_required && Math.abs(v - r.cv_required) / r.cv_required < 0.005) return '同左（未阻塞）'
   return `${fmt(v)}（未按阻塞截断）`
 }
-// 缩径管件修正: 液体显示 Fp/FLp，气体显示 Fp/xTp；未缩径时 Fp=1、FLp=FL
+// 缩径管件修正: 液体显示 Fp/FLp，气体显示 Fp/xTp；未缩径时显示“未缩径”
+// reduced/phase 优先取后端标志；旧结果（重算前）分别用 Fp<1.0、fl_eff===0 兜底
 function pipeFactorText(r) {
   if (!r) return '—'
   let d = r.detail
   if (typeof d === 'string') { try { d = JSON.parse(d) } catch { d = null } }
   const cv = d && d.cv ? d.cv : null
-  const isGas = ['gas', 'steam', 'saturated'].includes(r.phase)
+  const reduced = r.reduced_port === true || (r.fp != null && Number(r.fp) < 1.0)
+  if (!reduced) return '—（未缩径）'
+  let isGas = ['gas', 'steam', 'saturated'].includes(r.phase)
+  if (!r.phase) isGas = (r.fl_eff != null && Number(r.fl_eff) === 0)
   const parts = []
   if (r.fp != null) parts.push(`Fp ${Number(r.fp).toFixed(4)}`)
   if (isGas) {
-    const xtp = cv && cv['xT'] != null ? cv['xT'] : null
+    const xtp = cv && (cv['xTP'] != null ? cv['xTP'] : cv['xT'])
     if (xtp != null) parts.push(`xTp ${Number(xtp).toFixed(3)}`)
   } else {
-    const flp = r.fl_eff != null ? r.fl_eff : (cv && cv['FLp'])
+    const flp = (r.fl_eff != null && Number(r.fl_eff) > 0) ? r.fl_eff : (cv && cv['FLp'])
     if (flp) parts.push(`FLp ${Number(flp).toFixed(3)}`)
   }
-  if (parts.length < 2) return '—（未缩径）'
-  return parts.join('｜')
+  return parts.length ? parts.join('｜') : '—（未缩径）'
 }
 function openingClass(o) { if (o == null) return {}; if (o > 100) return {val:'val-warn'}; if (o > 90 || o < 10) return {val:'val-warn'}; return {} }
 function noiseClass(n) { if (n == null) return {}; if (n > 85) return {val:'val-danger'}; if (n > 75) return {val:'val-warn'}; return {} }
